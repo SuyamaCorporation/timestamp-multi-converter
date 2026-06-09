@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>タイムスタンプ多形式コンバータ</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic", sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+</style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+<div class="max-w-5xl mx-auto px-4 py-6">
+  <header class="mb-6">
+    <h1 class="text-2xl sm:text-3xl font-bold text-slate-900">タイムスタンプ多形式コンバータ</h1>
+    <p class="text-sm text-slate-600 mt-1">UNIX秒 / ミリ秒 / ISO 8601 / RFC 2822 / 日本語形式 などを相互変換。タイムゾーン 12 種切替・現在時刻スナップショット・履歴 10 件。</p>
+  </header>
+
+  <section class="bg-white rounded-lg shadow border border-slate-200 p-4">
+    <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto_auto] gap-3 items-end">
+      <div>
+        <label for="input" class="block text-sm font-medium text-slate-700 mb-1">タイムスタンプ入力</label>
+        <input id="input" type="text" autocomplete="off" spellcheck="false" class="w-full px-3 py-2 border border-slate-300 rounded mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-400" placeholder="例: 1717900800 / 2026-06-10T12:34:56+09:00 / Tue, 10 Jun 2026 12:34:56 +0900" />
+      </div>
+      <div>
+        <label for="tz" class="block text-sm font-medium text-slate-700 mb-1">表示タイムゾーン</label>
+        <select id="tz" class="px-3 py-2 border border-slate-300 rounded text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-400">
+        </select>
+      </div>
+      <div class="flex gap-2">
+        <button id="now-btn" class="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm whitespace-nowrap">現在時刻</button>
+        <button id="clear-btn" class="px-3 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-sm">クリア</button>
+      </div>
+    </div>
+    <p id="error-msg" class="text-sm text-red-600 mt-2 hidden" role="alert"></p>
+    <p id="info-msg" class="text-sm text-slate-500 mt-2"></p>
+  </section>
+
+  <section class="bg-white rounded-lg shadow border border-slate-200 p-4 mt-4">
+    <h2 class="text-sm font-medium text-slate-700 mb-2">変換結果（クリックでコピー）</h2>
+    <div id="results" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+  </section>
+
+  <section class="bg-white rounded-lg shadow border border-slate-200 p-4 mt-4">
+    <div class="flex items-center justify-between mb-2">
+      <h2 class="text-sm font-medium text-slate-700">履歴（最大 10 件）</h2>
+      <button id="clear-history" class="text-xs px-2 py-1 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded">履歴クリア</button>
+    </div>
+    <ul id="history-list" class="text-sm space-y-1 max-h-80 overflow-auto scrollbar-thin"></ul>
+  </section>
+
+  <footer class="mt-8 text-center text-xs text-slate-500">
+    アプリ工場 #443 ／ 単一 HTML・Intl.DateTimeFormat ベース・外部送信なし
+  </footer>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const inputEl = $('input');
+  const tzEl = $('tz');
+  const errEl = $('error-msg');
+  const infoEl = $('info-msg');
+  const resultsEl = $('results');
+  const historyEl = $('history-list');
+  const STORAGE_KEY = 'app443_ts_history_v1';
+
+  const TZS = [
+    { id: 'Asia/Tokyo', label: 'JST (UTC+9) 日本' },
+    { id: 'UTC', label: 'UTC (UTC+0)' },
+    { id: 'America/Los_Angeles', label: 'PST/PDT (米国西海岸)' },
+    { id: 'America/New_York', label: 'EST/EDT (米国東海岸)' },
+    { id: 'America/Chicago', label: 'CST/CDT (米中部)' },
+    { id: 'Europe/London', label: 'GMT/BST (英国)' },
+    { id: 'Europe/Paris', label: 'CET/CEST (中央欧州)' },
+    { id: 'Europe/Berlin', label: 'CET/CEST (ベルリン)' },
+    { id: 'Asia/Shanghai', label: 'CST (中国)' },
+    { id: 'Asia/Singapore', label: 'SGT (シンガポール)' },
+    { id: 'Asia/Kolkata', label: 'IST (インド)' },
+    { id: 'Australia/Sydney', label: 'AEST/AEDT (シドニー)' }
+  ];
+
+  function populateTz() {
+    TZS.forEach(t => {
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = t.label;
+      if (t.id === 'Asia/Tokyo') o.selected = true;
+      tzEl.appendChild(o);
+    });
+  }
+
+  function tryParse(s) {
+    s = s.trim();
+    if (!s) return null;
+    // unix seconds (10 digits) or milliseconds (13 digits) integer
+    if (/^-?\d+$/.test(s)) {
+      const n = Number(s);
+      // heuristic: >= 1e12 => ms, else seconds
+      const ms = Math.abs(n) >= 1e12 ? n : n * 1000;
+      const d = new Date(ms);
+      if (!isNaN(d.getTime())) return { date: d, kind: Math.abs(n) >= 1e12 ? 'UNIX ms' : 'UNIX 秒' };
+    }
+    // try native Date.parse for ISO 8601 / RFC 2822
+    const t = Date.parse(s);
+    if (!isNaN(t)) return { date: new Date(t), kind: 'ISO/RFC' };
+    // Japanese form: 2026年6月10日 12時34分56秒
+    const jp = /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})時(?:(\d{1,2})分(?:(\d{1,2})秒)?)?)?$/.exec(s);
+    if (jp) {
+      const [, y, mo, da, h='0', mi='0', se='0'] = jp;
+      const iso = `${y}-${String(mo).padStart(2,'0')}-${String(da).padStart(2,'0')}T${String(h).padStart(2,'0')}:${String(mi).padStart(2,'0')}:${String(se).padStart(2,'0')}+09:00`;
+      const d = new Date(iso);
+      if (!isNaN(d.getTime())) return { date: d, kind: '日本語形式 (JST 解釈)' };
+    }
+    // slash form: 2026/06/10 12:34:56 -> treat as local
+    const sl = /^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/.exec(s);
+    if (sl) {
+      const [, y, mo, da, h='0', mi='0', se='0'] = sl;
+      const d = new Date(Number(y), Number(mo)-1, Number(da), Number(h), Number(mi), Number(se));
+      if (!isNaN(d.getTime())) return { date: d, kind: 'ローカル日時' };
+    }
+    return null;
+  }
+
+  function pad(n, w=2) { return String(n).padStart(w, '0'); }
+
+  function partsInTz(d, tz) {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      weekday: 'short', timeZoneName: 'shortOffset'
+    });
+    const parts = fmt.formatToParts(d);
+    const out = {};
+    for (const p of parts) out[p.type] = p.value;
+    // hour can be "24" in some impls — normalize
+    if (out.hour === '24') out.hour = '00';
+    return out;
+  }
+
+  function offsetMinutes(d, tz) {
+    // compute by formatting and diffing
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+    const parts = Object.fromEntries(dtf.formatToParts(d).map(p => [p.type, p.value]));
+    const asUTC = Date.UTC(
+      Number(parts.year), Number(parts.month)-1, Number(parts.day),
+      Number(parts.hour === '24' ? '00' : parts.hour), Number(parts.minute), Number(parts.second)
+    );
+    return Math.round((asUTC - d.getTime()) / 60000);
+  }
+
+  function offsetStr(mins) {
+    const sign = mins >= 0 ? '+' : '-';
+    const a = Math.abs(mins);
+    return `${sign}${pad(Math.floor(a/60))}:${pad(a%60)}`;
+  }
+
+  function formatIsoInTz(d, tz) {
+    const p = partsInTz(d, tz);
+    const off = offsetMinutes(d, tz);
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}${offsetStr(off)}`;
+  }
+
+  function formatRfc2822(d) {
+    return d.toUTCString().replace('GMT', '+0000');
+  }
+
+  function formatJp(d, tz) {
+    const p = partsInTz(d, tz);
+    return `${p.year}年${Number(p.month)}月${Number(p.day)}日 ${p.hour}時${p.minute}分${p.second}秒`;
+  }
+
+  function formatJpWareki(d, tz) {
+    // 令和（2019/05/01〜）対応のみ正確化、それ以前は西暦をフォールバック表示
+    const p = partsInTz(d, tz);
+    const y = Number(p.year), mo = Number(p.month), da = Number(p.day);
+    // Reiwa start 2019-05-01
+    const isReiwa = (y > 2019) || (y === 2019 && (mo > 5 || (mo === 5 && da >= 1)));
+    if (isReiwa) {
+      const ry = y - 2018; // 2019 = 元年(1)
+      const ryLabel = ry === 1 ? '元' : String(ry);
+      return `令和${ryLabel}年${mo}月${da}日 ${p.hour}:${p.minute}:${p.second}`;
+    }
+    // Heisei start 1989-01-08
+    const isHeisei = (y > 1989) || (y === 1989 && (mo > 1 || (mo === 1 && da >= 8)));
+    if (isHeisei) {
+      const hy = y - 1988;
+      const hyLabel = hy === 1 ? '元' : String(hy);
+      return `平成${hyLabel}年${mo}月${da}日 ${p.hour}:${p.minute}:${p.second}`;
+    }
+    return `${y}年${mo}月${da}日 ${p.hour}:${p.minute}:${p.second}（和暦対応外）`;
+  }
+
+  function formatRelative(d) {
+    const diff = (Date.now() - d.getTime()) / 1000; // sec
+    const past = diff >= 0;
+    const a = Math.abs(diff);
+    const units = [
+      { s: 60, n: '秒' },
+      { s: 3600, n: '分', div: 60 },
+      { s: 86400, n: '時間', div: 3600 },
+      { s: 86400*30, n: '日', div: 86400 },
+      { s: 86400*365, n: 'ヶ月', div: 86400*30 },
+      { s: Infinity, n: '年', div: 86400*365 }
+    ];
+    for (const u of units) {
+      if (a < u.s) {
+        const v = Math.floor(a / (u.div || 1));
+        return past ? `${v}${u.n}前` : `${v}${u.n}後`;
+      }
+    }
+    return '';
+  }
+
+  function buildResults(d, tz) {
+    const items = [
+      { label: 'UNIX 秒', value: String(Math.floor(d.getTime()/1000)) },
+      { label: 'UNIX ミリ秒', value: String(d.getTime()) },
+      { label: `ISO 8601 (${tz})`, value: formatIsoInTz(d, tz) },
+      { label: 'ISO 8601 (UTC)', value: d.toISOString() },
+      { label: 'RFC 2822 (UTC)', value: formatRfc2822(d) },
+      { label: `日本語形式 (${tz})`, value: formatJp(d, tz) },
+      { label: '和暦 (令和/平成)', value: formatJpWareki(d, tz) },
+      { label: '相対時刻', value: formatRelative(d) }
+    ];
+    return items;
+  }
+
+  function render(d, tz, parseKind) {
+    if (!d) {
+      resultsEl.innerHTML = '<div class="text-slate-400 text-sm sm:col-span-2 p-2">入力を解釈できませんでした。</div>';
+      infoEl.textContent = '';
+      return;
+    }
+    infoEl.textContent = `解釈: ${parseKind} / 内部 epoch ms = ${d.getTime()}`;
+    const items = buildResults(d, tz);
+    resultsEl.innerHTML = '';
+    items.forEach(it => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'text-left border border-slate-200 rounded p-3 hover:bg-blue-50 hover:border-blue-300 focus:outline-none focus:ring-2 focus:ring-blue-400';
+      card.innerHTML = `<div class="text-xs text-slate-500">${it.label}</div><div class="mono text-sm break-all mt-1">${escapeHtml(it.value)}</div>`;
+      card.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(it.value);
+          const orig = card.querySelector('div.text-xs').textContent;
+          card.querySelector('div.text-xs').textContent = orig + '（コピーしました）';
+          setTimeout(() => { card.querySelector('div.text-xs').textContent = orig; }, 1200);
+        } catch {}
+      });
+      resultsEl.appendChild(card);
+    });
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function loadHistory() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { return []; }
+  }
+  function saveHistory(arr) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(arr.slice(0, 10))); } catch {}
+  }
+  function pushHistory(raw, epoch) {
+    if (!raw) return;
+    const arr = loadHistory();
+    arr.unshift({ ts: Date.now(), raw: raw.slice(0, 120), epoch });
+    saveHistory(arr);
+    renderHistory();
+  }
+  function renderHistory() {
+    const arr = loadHistory();
+    historyEl.innerHTML = '';
+    if (arr.length === 0) {
+      historyEl.innerHTML = '<li class="text-slate-400">履歴なし</li>';
+      return;
+    }
+    arr.forEach(it => {
+      const li = document.createElement('li');
+      li.className = 'flex items-center gap-2 border-b border-slate-100 py-1';
+      const d = new Date(it.ts);
+      const ts = `${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      li.innerHTML = `<span class="text-slate-400 text-xs w-16">${ts}</span><span class="flex-1 truncate mono text-slate-700">${escapeHtml(it.raw)}</span>`;
+      const btn = document.createElement('button');
+      btn.className = 'text-xs px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded border border-slate-300';
+      btn.textContent = '再変換';
+      btn.addEventListener('click', () => {
+        inputEl.value = it.raw;
+        run(false);
+      });
+      li.appendChild(btn);
+      historyEl.appendChild(li);
+    });
+  }
+
+  let timer = null;
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(() => run(true), 250);
+  }
+
+  function run(saveHist) {
+    const raw = inputEl.value.trim();
+    errEl.classList.add('hidden');
+    if (!raw) {
+      resultsEl.innerHTML = '<div class="text-slate-400 text-sm sm:col-span-2 p-2">タイムスタンプを入力してください。</div>';
+      infoEl.textContent = '';
+      return;
+    }
+    const parsed = tryParse(raw);
+    if (!parsed) {
+      errEl.textContent = '入力を日時として解釈できません。例: 1717900800 / 2026-06-10T12:34:56+09:00 / 2026年6月10日 12時34分';
+      errEl.classList.remove('hidden');
+      render(null);
+      return;
+    }
+    render(parsed.date, tzEl.value, parsed.kind);
+    if (saveHist) pushHistory(raw, parsed.date.getTime());
+  }
+
+  // events
+  inputEl.addEventListener('input', schedule);
+  tzEl.addEventListener('change', () => run(false));
+  $('now-btn').addEventListener('click', () => {
+    const now = new Date();
+    inputEl.value = String(Math.floor(now.getTime()/1000));
+    run(true);
+  });
+  $('clear-btn').addEventListener('click', () => {
+    inputEl.value = '';
+    run(false);
+  });
+  $('clear-history').addEventListener('click', () => {
+    try { localStorage.removeItem(STORAGE_KEY); } catch {}
+    renderHistory();
+  });
+
+  populateTz();
+  renderHistory();
+  run(false);
+})();
+</script>
+</body>
+</html>
